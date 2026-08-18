@@ -192,15 +192,27 @@ class RecordingReader:
         connection = self._connect()
         try:
             self._validate(connection)
+            raw_columns = {
+                str(row[1])
+                for row in connection.execute("PRAGMA table_info(raw_frames)")
+            }
+            source_device_sql = (
+                "source_device" if "source_device" in raw_columns else "''"
+            )
+            device_slot_sql = (
+                "device_slot" if "device_slot" in raw_columns else "NULL"
+            )
             exists = connection.execute(
                 "SELECT 1 FROM sessions WHERE id = ?", (int(session_id),)
             ).fetchone()
             if exists is None:
                 raise RecordingReadError(f"session {session_id} does not exist")
             cursor = connection.execute(
-                """
+                f"""
                 SELECT timestamp, can_id, is_extended, is_remote, dlc, data,
-                       channel, hardware_timestamp, source
+                       channel, hardware_timestamp, source,
+                       {source_device_sql} AS source_device,
+                       {device_slot_sql} AS device_slot
                 FROM raw_frames
                 WHERE session_id = ?
                 ORDER BY timestamp, id
@@ -226,6 +238,12 @@ class RecordingReader:
                             else int(row["hardware_timestamp"])
                         ),
                         source=str(row["source"]),
+                        source_device=str(row["source_device"]),
+                        device_slot=(
+                            None
+                            if row["device_slot"] is None
+                            else int(row["device_slot"])
+                        ),
                     )
         finally:
             connection.close()

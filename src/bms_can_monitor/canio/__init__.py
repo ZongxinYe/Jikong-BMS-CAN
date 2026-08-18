@@ -2,7 +2,12 @@
 
 from .bus_config import BusConfig
 from .can_worker import CanReceiveWorker, ReceiveWorkerStats
-from .canalyst2_adapter import AdapterState, Canalyst2Adapter, Canalyst2Error
+from .canalyst2_adapter import (
+    AdapterState,
+    Canalyst2Adapter,
+    Canalyst2DeviceLease,
+    Canalyst2Error,
+)
 from .control_safety import (
     CONTROL_CONFIRMATION_PHRASE,
     ControlAuthorization,
@@ -28,6 +33,7 @@ __all__ = [
     "CanEventType",
     "CanReceiveWorker",
     "Canalyst2Adapter",
+    "Canalyst2DeviceLease",
     "Canalyst2Error",
     "CONTROL_CONFIRMATION_PHRASE",
     "ControlAuthorization",

@@ -4,6 +4,7 @@ from bms_can_monitor.canio.bus_config import BusConfig
 from bms_can_monitor.canio.canalyst2_adapter import (
     AdapterState,
     Canalyst2Adapter,
+    Canalyst2DeviceLease,
     Canalyst2Error,
 )
 from bms_can_monitor.canio.diagnostics import collect_diagnostics
@@ -37,6 +38,44 @@ def test_connect_failure_closes_open_device(fake_controlcan_dll):
     assert any(name == "VCI_CloseDevice" for name, _ in fake_controlcan_dll.calls)
     adapter.close(suppress_errors=True)
     assert adapter.state is AdapterState.CLOSED
+
+
+def test_two_channels_share_one_physical_device_lifecycle(fake_controlcan_dll):
+    lease = Canalyst2DeviceLease(4, 0, dll=fake_controlcan_dll)
+    channel_0 = Canalyst2Adapter(
+        BusConfig(device_index=0, channel=0),
+        device_lease=lease,
+    )
+    channel_1 = Canalyst2Adapter(
+        BusConfig(device_index=0, channel=1),
+        device_lease=lease,
+    )
+
+    channel_0.connect()
+    channel_1.connect()
+
+    assert lease.users == 2
+    assert [name for name, _ in fake_controlcan_dll.calls].count(
+        "VCI_OpenDevice"
+    ) == 1
+    assert [
+        args[2]
+        for name, args in fake_controlcan_dll.calls
+        if name == "VCI_InitCAN"
+    ] == [0, 1]
+
+    channel_0.close()
+    assert lease.users == 1
+    assert [name for name, _ in fake_controlcan_dll.calls].count(
+        "VCI_CloseDevice"
+    ) == 0
+    assert channel_1.is_started is True
+
+    channel_1.close()
+    assert lease.users == 0
+    assert [name for name, _ in fake_controlcan_dll.calls].count(
+        "VCI_CloseDevice"
+    ) == 1
 
 
 def test_transmit_preserves_frame_flags_and_remote_dlc(fake_controlcan_dll):

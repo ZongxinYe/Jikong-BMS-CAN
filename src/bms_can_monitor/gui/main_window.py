@@ -11,10 +11,9 @@ from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QDockWidget,
-    QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
-    QFrame,
+    QGridLayout,
     QHBoxLayout,
     QHeaderView,
     QLabel,
@@ -43,6 +42,7 @@ from .controller import (
     DbcMismatchError,
     GuiController,
     GuiStats,
+    LiveChannelConfig,
     RecordingState,
     SourceState,
     SQLITE_REPLAY_SUFFIXES,
@@ -53,7 +53,7 @@ from .models import (
     FrameTableModel,
 )
 from .widgets import WaveformPanel
-from .replay_dialog import ReplaySessionDialog
+from .replay_dialog import ReplayOptionsDialog, ReplaySessionDialog
 
 
 APP_STYLE = """
@@ -103,6 +103,8 @@ class MainWindow(QMainWindow):
         self.setStyleSheet(APP_STYLE)
         self._user_data_directory = user_data_directory()
         self._last_recording_directory = records_directory()
+        self._replay_speed = 1.0
+        self._replay_loop = False
 
         self._create_actions()
         self._create_toolbar()
@@ -176,7 +178,7 @@ class MainWindow(QMainWindow):
         self.addToolBar(toolbar)
 
     def _create_connection_dock(self) -> None:
-        dock = QDockWidget("连接与回放", self)
+        dock = QDockWidget("连接", self)
         dock.setObjectName("connectionDock")
         dock.setAllowedAreas(Qt.DockWidgetArea.LeftDockWidgetArea | Qt.DockWidgetArea.RightDockWidgetArea)
         panel = QWidget()
@@ -192,8 +194,10 @@ class MainWindow(QMainWindow):
         root.addWidget(self.source_label)
         root.addWidget(self.source_detail_label)
 
-        form = QFormLayout()
-        form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+        self.connection_form = QFormLayout()
+        self.connection_form.setFieldGrowthPolicy(
+            QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow
+        )
         self.device_index_spin = QSpinBox()
         self.device_index_spin.setRange(0, 15)
         self.channel_combo = QComboBox()
@@ -212,6 +216,39 @@ class MainWindow(QMainWindow):
         self.dll_path_edit = QLineEdit(str(BusConfig().effective_dll_path))
         self.dll_path_edit.setCursorPosition(0)
         self.dll_path_edit.setToolTip(self.dll_path_edit.text())
+        self.four_channel_check = QCheckBox("多通道模式（最多四路）")
+        self.four_channel_check.setChecked(True)
+        self.multi_source_panel = QWidget()
+        source_grid = QGridLayout(self.multi_source_panel)
+        source_grid.setContentsMargins(0, 0, 0, 0)
+        source_grid.setHorizontalSpacing(5)
+        source_grid.setVerticalSpacing(4)
+        source_grid.addWidget(QLabel("启用"), 0, 0)
+        source_grid.addWidget(QLabel("BMS"), 0, 1)
+        source_grid.addWidget(QLabel("CAN 盒"), 0, 2)
+        source_grid.addWidget(QLabel("通道"), 0, 3)
+        self.multi_enabled_checks: list[QCheckBox] = []
+        self.multi_device_spins: list[QSpinBox] = []
+        self.multi_channel_combos: list[QComboBox] = []
+        defaults = ((0, 0), (0, 1), (1, 0), (1, 1))
+        for slot, (device_index, channel) in enumerate(defaults):
+            enabled_check = QCheckBox()
+            enabled_check.setChecked(slot < 2)
+            enabled_check.setToolTip(f"启用 BMS {slot + 1} 对应的物理 CAN 通道")
+            device_spin = QSpinBox()
+            device_spin.setRange(0, 15)
+            device_spin.setValue(device_index)
+            channel_combo = QComboBox()
+            channel_combo.addItem("CAN1", 0)
+            channel_combo.addItem("CAN2", 1)
+            channel_combo.setCurrentIndex(channel_combo.findData(channel))
+            source_grid.addWidget(enabled_check, slot + 1, 0, Qt.AlignmentFlag.AlignCenter)
+            source_grid.addWidget(QLabel(str(slot + 1)), slot + 1, 1)
+            source_grid.addWidget(device_spin, slot + 1, 2)
+            source_grid.addWidget(channel_combo, slot + 1, 3)
+            self.multi_enabled_checks.append(enabled_check)
+            self.multi_device_spins.append(device_spin)
+            self.multi_channel_combos.append(channel_combo)
         dll_row = QWidget()
         dll_layout = QHBoxLayout(dll_row)
         dll_layout.setContentsMargins(0, 0, 0, 0)
@@ -222,26 +259,37 @@ class MainWindow(QMainWindow):
         dll_button.setToolTip("选择 ControlCAN.dll")
         dll_button.clicked.connect(self._browse_dll)
         dll_layout.addWidget(dll_button)
-        form.addRow("设备号", self.device_index_spin)
-        form.addRow("通道", self.channel_combo)
-        form.addRow("波特率", self.bitrate_combo)
-        form.addRow("控制地址", self.address_spin)
-        form.addRow("工作模式", self.mode_combo)
-        form.addRow("驱动库", dll_row)
-        root.addLayout(form)
+        self.connection_form.addRow("采集模式", self.four_channel_check)
+        self.connection_form.addRow("通道映射", self.multi_source_panel)
+        self.connection_form.addRow("单路设备", self.device_index_spin)
+        self.connection_form.addRow("单路通道", self.channel_combo)
+        self.connection_form.addRow("控制地址", self.address_spin)
+        self.connection_form.addRow("波特率", self.bitrate_combo)
+        root.addLayout(self.connection_form)
+        self.four_channel_check.toggled.connect(self._set_four_channel_mode)
 
-        separator = QFrame()
-        separator.setFrameShape(QFrame.Shape.HLine)
-        root.addWidget(separator)
-        replay_form = QFormLayout()
-        self.replay_speed_spin = QDoubleSpinBox()
-        self.replay_speed_spin.setRange(0.1, 100.0)
-        self.replay_speed_spin.setValue(1.0)
-        self.replay_speed_spin.setSuffix(" x")
-        self.replay_loop_check = QCheckBox("循环")
-        replay_form.addRow("回放速度", self.replay_speed_spin)
-        replay_form.addRow("", self.replay_loop_check)
-        root.addLayout(replay_form)
+        self.advanced_toggle = QToolButton()
+        self.advanced_toggle.setText("高级设置")
+        self.advanced_toggle.setCheckable(True)
+        self.advanced_toggle.setArrowType(Qt.ArrowType.RightArrow)
+        self.advanced_toggle.setToolButtonStyle(
+            Qt.ToolButtonStyle.ToolButtonTextBesideIcon
+        )
+        root.addWidget(self.advanced_toggle)
+
+        self.advanced_panel = QWidget()
+        advanced_form = QFormLayout(self.advanced_panel)
+        advanced_form.setContentsMargins(0, 0, 0, 0)
+        advanced_form.setFieldGrowthPolicy(
+            QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow
+        )
+        advanced_form.addRow("工作模式", self.mode_combo)
+        advanced_form.addRow("驱动库", dll_row)
+        self.advanced_panel.setVisible(False)
+        root.addWidget(self.advanced_panel)
+        self.advanced_toggle.toggled.connect(self._set_advanced_visible)
+
+        self._set_four_channel_mode(True)
         root.addStretch(1)
         dock.setWidget(panel)
         self.addDockWidget(Qt.DockWidgetArea.LeftDockWidgetArea, dock)
@@ -292,8 +340,11 @@ class MainWindow(QMainWindow):
         self.frame_proxy.setSourceModel(self.frame_model)
         self.frame_table = self._table(self.frame_proxy)
         header = self.frame_table.horizontalHeader()
-        header.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
         header.setSectionResizeMode(6, QHeaderView.ResizeMode.Stretch)
+        for column, width in enumerate((105, 58, 105, 72, 64, 42, 240, 120, 52, 150)):
+            if column != 6:
+                self.frame_table.setColumnWidth(column, width)
         root.addWidget(self.frame_table)
         self.frame_filter_edit.textChanged.connect(self.frame_proxy.set_query)
         self.frame_pause_check.toggled.connect(self._pause_frames)
@@ -376,9 +427,64 @@ class MainWindow(QMainWindow):
             dll_path=Path(path_text) if path_text else None,
         )
 
+    def _live_channel_configs(self) -> tuple[LiveChannelConfig, ...]:
+        path_text = self.dll_path_edit.text().strip()
+        common = {
+            "bitrate": int(self.bitrate_combo.currentData()),
+            "device_address": 0,
+            "mode": int(self.mode_combo.currentData()),
+            "dll_path": Path(path_text) if path_text else None,
+        }
+        sources = tuple(
+            LiveChannelConfig(
+                slot,
+                BusConfig(
+                    device_index=device_spin.value(),
+                    channel=int(channel_combo.currentData()),
+                    **common,
+                ),
+                alias=f"BMS {slot + 1}",
+            )
+            for slot, (enabled_check, device_spin, channel_combo) in enumerate(
+                zip(
+                    self.multi_enabled_checks,
+                    self.multi_device_spins,
+                    self.multi_channel_combos,
+                )
+            )
+            if enabled_check.isChecked()
+        )
+        if not sources:
+            raise ValueError("请至少启用一路 CAN 通道")
+        return sources
+
+    def _set_four_channel_mode(self, enabled: bool) -> None:
+        self._set_connection_row_visible(self.multi_source_panel, enabled)
+        for widget in (
+            self.device_index_spin,
+            self.channel_combo,
+            self.address_spin,
+        ):
+            self._set_connection_row_visible(widget, not enabled)
+
+    def _set_connection_row_visible(self, field: QWidget, visible: bool) -> None:
+        field.setVisible(visible)
+        label = self.connection_form.labelForField(field)
+        if label is not None:
+            label.setVisible(visible)
+
+    def _set_advanced_visible(self, visible: bool) -> None:
+        self.advanced_panel.setVisible(visible)
+        self.advanced_toggle.setArrowType(
+            Qt.ArrowType.DownArrow if visible else Qt.ArrowType.RightArrow
+        )
+
     def _connect_live(self) -> None:
         try:
-            self.controller.connect_live(self._bus_config())
+            if self.four_channel_check.isChecked():
+                self.controller.connect_live_channels(self._live_channel_configs())
+            else:
+                self.controller.connect_live(self._bus_config())
         except Exception as exc:
             self._show_error(str(exc))
 
@@ -398,6 +504,8 @@ class MainWindow(QMainWindow):
         replay_path = Path(path)
         session_id: int | None = None
         selected_session = None
+        speed = self._replay_speed
+        loop = self._replay_loop
         try:
             if replay_path.suffix.lower() in SQLITE_REPLAY_SUFFIXES:
                 sessions = self.controller.recording_sessions(replay_path)
@@ -425,10 +533,21 @@ class MainWindow(QMainWindow):
                     )
                     if answer != QMessageBox.StandardButton.Yes:
                         return
+            options = ReplayOptionsDialog(
+                self,
+                speed=self._replay_speed,
+                loop=self._replay_loop,
+            )
+            if options.exec() != ReplayOptionsDialog.DialogCode.Accepted:
+                return
+            speed = options.speed
+            loop = options.loop
+            self._replay_speed = speed
+            self._replay_loop = loop
             self.controller.start_replay(
                 replay_path,
-                speed=self.replay_speed_spin.value(),
-                loop=self.replay_loop_check.isChecked(),
+                speed=speed,
+                loop=loop,
                 session_id=session_id,
             )
         except DbcMismatchError:
@@ -443,8 +562,8 @@ class MainWindow(QMainWindow):
                 try:
                     self.controller.start_replay(
                         replay_path,
-                        speed=self.replay_speed_spin.value(),
-                        loop=self.replay_loop_check.isChecked(),
+                        speed=speed,
+                        loop=loop,
                         session_id=session_id,
                         allow_dbc_mismatch=True,
                     )
@@ -611,7 +730,8 @@ class MainWindow(QMainWindow):
                     self.bms_overview_tabs.removeTab(index)
                 dashboard.deleteLater()
         for address in sorted(desired):
-            self._ensure_bms_dashboard(address)
+            dashboard = self._ensure_bms_dashboard(address)
+            self._update_dashboard_tab_label(address, dashboard)
         self._refresh_dashboard_aliases()
 
     def _ensure_bms_dashboard(self, device_address: int) -> BmsDashboard:
@@ -627,8 +747,31 @@ class MainWindow(QMainWindow):
         self.bms_overview_tabs.insertTab(
             insertion_index, dashboard, f"BMS {device_address}"
         )
+        self._update_dashboard_tab_label(device_address, dashboard)
         self._refresh_dashboard_aliases()
         return dashboard
+
+    def _update_dashboard_tab_label(
+        self,
+        device_address: int,
+        dashboard: BmsDashboard,
+    ) -> None:
+        index = self.bms_overview_tabs.indexOf(dashboard)
+        if index < 0:
+            return
+        source = self.controller.slot_source(device_address)
+        if source is None:
+            self.bms_overview_tabs.setTabText(index, f"BMS {device_address}")
+            self.bms_overview_tabs.setTabToolTip(index, "")
+            return
+        self.bms_overview_tabs.setTabText(
+            index,
+            f"BMS {device_address + 1} · CAN{source[1] + 1}",
+        )
+        self.bms_overview_tabs.setTabToolTip(
+            index,
+            f"{source[0] or '未知序列号'} / CAN{source[1] + 1}",
+        )
 
     def _refresh_dashboard_aliases(self) -> None:
         if not self.bms_dashboards:
@@ -673,8 +816,17 @@ class MainWindow(QMainWindow):
             self.address_spin,
             self.mode_combo,
             self.dll_path_edit,
+            self.four_channel_check,
         ):
             widget.setEnabled(idle)
+        for widget in (
+            *self.multi_enabled_checks,
+            *self.multi_device_spins,
+            *self.multi_channel_combos,
+        ):
+            widget.setEnabled(idle and self.four_channel_check.isChecked())
+        if idle:
+            self._set_four_channel_mode(self.four_channel_check.isChecked())
         self.control_panel.set_device_address(self.controller.current_config.device_address)
         self._refresh_control_availability()
 
@@ -707,11 +859,24 @@ class MainWindow(QMainWindow):
             self.record_status.setToolTip("")
 
     def _update_stats(self, stats: GuiStats) -> None:
-        self.rate_status.setText(f"{stats.frames_per_second:,.0f} 帧/s")
-        self.total_status.setText(f"{stats.frames_processed:,} 帧")
+        self.rate_status.setText(f"输入 {stats.frames_per_second:,.0f} 帧/s")
+        if stats.source_received_frames:
+            self.total_status.setText(
+                f"接收 {stats.source_received_frames:,} / "
+                f"处理 {stats.frames_processed:,}"
+            )
+        else:
+            self.total_status.setText(f"处理 {stats.frames_processed:,} 帧")
         self.queue_status.setText(f"队列 {stats.queue_depth:,}")
-        errors = stats.decode_errors + stats.source_dropped_frames
-        self.decode_status.setText(f"解析/丢帧 {errors:,}")
+        self.decode_status.setText(
+            f"解析错误 {stats.decode_errors:,} / "
+            f"接收错误 {stats.source_receive_errors:,} / "
+            f"软件丢帧 {stats.source_dropped_frames:,}"
+        )
+        self.decode_status.setToolTip(
+            "软件丢帧仅统计接收线程因内存队列已满而丢弃的帧；"
+            "接收错误表示 ControlCAN 接收调用失败。"
+        )
         recording = self.controller.recording_state
         if recording.active:
             queue_text = (

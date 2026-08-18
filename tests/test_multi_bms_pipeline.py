@@ -108,6 +108,42 @@ def test_waveform_series_are_isolated_by_address():
     }
 
 
+def test_identical_can_addresses_are_isolated_by_physical_device_slot():
+    buffer = SignalRingBuffer(["BattVolt"])
+    pipeline = DataPipeline(ring_buffer=buffer)
+    frames = (
+        CanFrame(
+            0x02F4,
+            pack("<HHB", 410, 4000, 50),
+            timestamp=1.0,
+            source="canalyst2",
+            source_device="SN-A",
+            device_slot=0,
+        ),
+        CanFrame(
+            0x02F4,
+            pack("<HHB", 408, 4000, 60),
+            timestamp=1.1,
+            source="canalyst2",
+            source_device="SN-B",
+            device_slot=2,
+        ),
+    )
+
+    messages = tuple(pipeline.process_frame(frame) for frame in frames)
+
+    assert [message.device_address for message in messages] == [0, 2]
+    assert pipeline.detected_addresses == (0, 2)
+    assert pipeline.snapshot(0).signals["BattVolt"].value == 41.0
+    assert pipeline.snapshot(2).signals["BattVolt"].value == pytest.approx(40.8)
+    assert [
+        point.value for point in buffer.series("BattVolt", device_address=0)
+    ] == [41.0]
+    assert [
+        point.value for point in buffer.series("BattVolt", device_address=2)
+    ] == [pytest.approx(40.8)]
+
+
 def test_reset_one_address_does_not_clear_other_bms():
     pipeline = DataPipeline(ring_buffer=SignalRingBuffer(["BattVolt"]))
     pipeline.process_frame(status_frame(0, voltage_raw=500, timestamp=1.0))

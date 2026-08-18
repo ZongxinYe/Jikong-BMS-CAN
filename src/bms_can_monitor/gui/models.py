@@ -70,7 +70,11 @@ class FrameTableModel(QAbstractTableModel):
                 frame.data.hex(" ").upper(),
                 message_name or "未解析",
                 "--" if device_address is None else str(device_address),
-                frame.source,
+                (
+                    frame.source
+                    if not frame.source_device
+                    else f"{frame.source_device} / CAN{frame.channel + 1}"
+                ),
             )
             return values[column]
         if role == Qt.ItemDataRole.TextAlignmentRole and column in {1, 2, 5, 8}:
@@ -93,14 +97,20 @@ class FrameTableModel(QAbstractTableModel):
             (row[0], row[1], None) if len(row) == 2 else row
             for row in rows
         ]
-        combined = self._rows + normalized
-        if len(combined) > self.max_rows:
+        if len(normalized) >= self.max_rows:
             self.beginResetModel()
-            self._rows = combined[-self.max_rows :]
+            self._rows = normalized[-self.max_rows :]
             self.endResetModel()
             return
+
+        overflow = len(self._rows) + len(normalized) - self.max_rows
+        if overflow > 0:
+            self.beginRemoveRows(QModelIndex(), 0, overflow - 1)
+            del self._rows[:overflow]
+            self.endRemoveRows()
+
         first = len(self._rows)
-        self.beginInsertRows(QModelIndex(), first, first + len(rows) - 1)
+        self.beginInsertRows(QModelIndex(), first, first + len(normalized) - 1)
         self._rows.extend(normalized)
         self.endInsertRows()
 

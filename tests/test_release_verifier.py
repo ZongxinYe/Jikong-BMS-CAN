@@ -18,15 +18,16 @@ def test_packaging_inputs_exist():
     assert (root / "docs" / "phase7-multi-bms-raw-replay.md").is_file()
     assert (root / "docs" / "v1.2-record-replay-reliability.md").is_file()
     assert (root / "docs" / "v1.3-close-confirmation.md").is_file()
-    assert __version__ == "1.3.0"
-    assert 'version = "1.3.0"' in (root / "pyproject.toml").read_text(
+    assert (root / "docs" / "v2.0-four-channel-physical-sources.md").is_file()
+    assert __version__ == "2.0.0"
+    assert 'version = "2.0.0"' in (root / "pyproject.toml").read_text(
         encoding="utf-8"
     )
     version_info = (root / "packaging" / "version_info.txt").read_text(
         encoding="utf-8"
     )
-    assert "FileVersion', u'1.3.0" in version_info
-    assert "ProductVersion', u'1.3.0" in version_info
+    assert "FileVersion', u'2.0.0" in version_info
+    assert "ProductVersion', u'2.0.0" in version_info
 
 
 def test_release_verifier_reports_missing_directory(tmp_path):
@@ -64,6 +65,6 @@ def test_release_manifest_contains_critical_hashes(tmp_path):
     output = module.write_manifest(release)
     manifest = json.loads(output.read_text(encoding="utf-8"))
     assert manifest["architecture"] == "x64"
-    assert manifest["version"] == "1.3.0"
+    assert manifest["version"] == "2.0.0"
     assert len(manifest["files"]) == 3
     assert all(len(item["sha256"]) == 64 for item in manifest["files"])

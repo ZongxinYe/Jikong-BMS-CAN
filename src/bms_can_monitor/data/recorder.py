@@ -15,7 +15,7 @@ from typing import Iterable, Mapping
 from bms_can_monitor.canio.events import CanEvent
 from bms_can_monitor.protocol.models import CanFrame, DecodedMessage
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 STORAGE_MODE_RAW_ONLY = "raw_only"
 STORAGE_MODE_LEGACY_SIGNALS = "legacy_signals"
 
@@ -47,7 +47,9 @@ CREATE TABLE IF NOT EXISTS raw_frames (
     data BLOB NOT NULL,
     channel INTEGER NOT NULL,
     hardware_timestamp INTEGER,
-    source TEXT NOT NULL
+    source TEXT NOT NULL,
+    source_device TEXT NOT NULL DEFAULT '',
+    device_slot INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS events (
@@ -300,6 +302,8 @@ class SessionRecorder:
                     frame.channel,
                     frame.hardware_timestamp,
                     frame.source,
+                    frame.source_device,
+                    frame.device_slot,
                 )
             )
         )
@@ -486,8 +490,9 @@ class SessionRecorder:
                 """
                 INSERT INTO raw_frames (
                     session_id, timestamp, can_id, is_extended, is_remote, dlc,
-                    data, channel, hardware_timestamp, source
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    data, channel, hardware_timestamp, source, source_device,
+                    device_slot
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 item.values,
             )
@@ -588,6 +593,18 @@ def initialize_schema(connection: sqlite3.Connection) -> None:
         if name not in existing_columns:
             connection.execute(
                 f"ALTER TABLE sessions ADD COLUMN {name} {definition}"
+            )
+    raw_frame_columns = {
+        str(row[1]) for row in connection.execute("PRAGMA table_info(raw_frames)")
+    }
+    raw_frame_additions = {
+        "source_device": "TEXT NOT NULL DEFAULT ''",
+        "device_slot": "INTEGER",
+    }
+    for name, definition in raw_frame_additions.items():
+        if name not in raw_frame_columns:
+            connection.execute(
+                f"ALTER TABLE raw_frames ADD COLUMN {name} {definition}"
             )
     if legacy_signals:
         connection.execute(

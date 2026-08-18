@@ -56,6 +56,8 @@ def export_raw_frames(
         "channel",
         "hardware_timestamp",
         "source",
+        "source_device",
+        "device_slot",
     )
     with output.open("w", encoding="utf-8-sig", newline="") as handle:
         writer = csv.DictWriter(handle, fieldnames=fieldnames)
@@ -76,6 +78,10 @@ def export_raw_frames(
                         else frame.hardware_timestamp
                     ),
                     "source": _excel_safe(frame.source),
+                    "source_device": _excel_safe(frame.source_device),
+                    "device_slot": (
+                        "" if frame.device_slot is None else frame.device_slot
+                    ),
                 }
             )
     return output

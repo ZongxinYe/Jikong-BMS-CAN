@@ -15,6 +15,7 @@ from bms_can_monitor.gui.controller import GuiController, RecordingState, Source
 from bms_can_monitor.gui.demo import build_demo_frames
 from bms_can_monitor.gui.app import configure_application, create_application
 from bms_can_monitor.gui.main_window import MainWindow
+from bms_can_monitor.gui.replay_dialog import ReplayOptionsDialog
 from bms_can_monitor.protocol import CanFrame
 
 
@@ -116,6 +117,148 @@ def test_main_window_creates_and_clears_five_bms_dashboards():
     assert window.waveform_panel.selected_addresses == ()
     assert window.waveform_panel._curves == {}
 
+    window.close()
+    app.processEvents()
+
+
+def test_multi_channel_mode_defaults_to_one_box_and_can_enable_four_endpoints(
+    monkeypatch,
+):
+    app = QApplication.instance() or QApplication([])
+    configure_application(app)
+    controller = GuiController(start_timers=False)
+    window = MainWindow(controller, confirm_on_close=False)
+    captured = []
+    monkeypatch.setattr(
+        controller,
+        "connect_live_channels",
+        lambda sources: captured.append(tuple(sources)),
+    )
+
+    window._connect_live()
+
+    assert window.four_channel_check.isChecked() is True
+    assert len(captured) == 1
+    sources = captured[0]
+    assert [source.device_slot for source in sources] == [0, 1]
+    assert [
+        (source.bus.device_index, source.bus.channel) for source in sources
+    ] == [(0, 0), (0, 1)]
+
+    window.multi_enabled_checks[2].setChecked(True)
+    window.multi_enabled_checks[3].setChecked(True)
+    window._connect_live()
+
+    sources = captured[1]
+    assert [source.device_slot for source in sources] == [0, 1, 2, 3]
+    assert [
+        (source.bus.device_index, source.bus.channel) for source in sources
+    ] == [(0, 0), (0, 1), (1, 0), (1, 1)]
+    assert all(source.bus.device_address == 0 for source in sources)
+    window.close()
+    app.processEvents()
+
+
+def test_connection_panel_hides_inactive_and_advanced_settings():
+    app = QApplication.instance() or QApplication([])
+    configure_application(app)
+    controller = GuiController(start_timers=False)
+    window = MainWindow(controller, confirm_on_close=False)
+    window.show()
+    app.processEvents()
+
+    assert window.multi_source_panel.isVisible() is True
+    assert window.device_index_spin.isVisible() is False
+    assert window.channel_combo.isVisible() is False
+    assert window.address_spin.isVisible() is False
+    assert window.advanced_panel.isVisible() is False
+
+    window.four_channel_check.setChecked(False)
+    app.processEvents()
+    assert window.multi_source_panel.isVisible() is False
+    assert window.device_index_spin.isVisible() is True
+    assert window.channel_combo.isVisible() is True
+    assert window.address_spin.isVisible() is True
+
+    window.advanced_toggle.setChecked(True)
+    app.processEvents()
+    assert window.advanced_panel.isVisible() is True
+    assert window.mode_combo.isVisible() is True
+    assert window.dll_path_edit.isVisible() is True
+    window.close()
+    app.processEvents()
+
+
+def test_replay_options_are_requested_after_file_selection(tmp_path, monkeypatch):
+    app = QApplication.instance() or QApplication([])
+    configure_application(app)
+    controller = GuiController(start_timers=False)
+    window = MainWindow(controller, confirm_on_close=False)
+    replay_path = tmp_path / "frames.csv"
+    started = []
+    monkeypatch.setattr(
+        QFileDialog,
+        "getOpenFileName",
+        lambda *args, **kwargs: (str(replay_path), ""),
+    )
+
+    def accept_options(dialog):
+        dialog.speed_spin.setValue(5.0)
+        dialog.loop_check.setChecked(True)
+        return ReplayOptionsDialog.DialogCode.Accepted
+
+    monkeypatch.setattr(ReplayOptionsDialog, "exec", accept_options)
+    monkeypatch.setattr(
+        controller,
+        "start_replay",
+        lambda *args, **kwargs: started.append((args, kwargs)),
+    )
+
+    window._open_replay()
+
+    assert len(started) == 1
+    assert started[0][0] == (replay_path,)
+    assert started[0][1]["speed"] == 5.0
+    assert started[0][1]["loop"] is True
+    assert window._replay_speed == 5.0
+    assert window._replay_loop is True
+    window.close()
+    app.processEvents()
+
+
+def test_four_physical_sources_label_dashboards_by_slot_and_channel():
+    app = QApplication.instance() or QApplication([])
+    configure_application(app)
+    controller = GuiController(start_timers=False)
+    window = MainWindow(controller, confirm_on_close=False)
+    frames = tuple(
+        CanFrame(
+            0x02F4,
+            bytes.fromhex("90 01 A0 0F 32"),
+            timestamp=time() + slot / 1000,
+            channel=slot % 2,
+            source="canalyst2",
+            source_device=f"SN-{slot // 2}",
+            device_slot=slot,
+        )
+        for slot in range(4)
+    )
+
+    controller.inject_frames(frames)
+    controller.drain_once(time_budget_ms=100)
+    app.processEvents()
+
+    assert [
+        window.bms_overview_tabs.tabText(index)
+        for index in range(window.bms_overview_tabs.count())
+    ] == [
+        "BMS 1 · CAN1",
+        "BMS 2 · CAN2",
+        "BMS 3 · CAN1",
+        "BMS 4 · CAN2",
+    ]
+    assert window.bms_overview_tabs.tabToolTip(0) == "SN-0 / CAN1"
+    assert window.bms_overview_tabs.tabToolTip(3) == "SN-1 / CAN2"
     window.close()
     app.processEvents()
 

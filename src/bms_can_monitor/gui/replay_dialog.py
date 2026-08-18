@@ -7,8 +7,11 @@ from datetime import datetime
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QCheckBox,
     QDialog,
     QDialogButtonBox,
+    QDoubleSpinBox,
+    QFormLayout,
     QHeaderView,
     QTableWidget,
     QTableWidgetItem,
@@ -17,6 +20,47 @@ from PySide6.QtWidgets import (
 )
 
 from bms_can_monitor.data import SessionSummary
+
+
+class ReplayOptionsDialog(QDialog):
+    def __init__(
+        self,
+        parent: QWidget | None = None,
+        *,
+        speed: float = 1.0,
+        loop: bool = False,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("回放设置")
+        self.setMinimumWidth(300)
+
+        root = QVBoxLayout(self)
+        form = QFormLayout()
+        self.speed_spin = QDoubleSpinBox()
+        self.speed_spin.setRange(0.1, 100.0)
+        self.speed_spin.setValue(speed)
+        self.speed_spin.setSuffix(" x")
+        self.loop_check = QCheckBox("循环回放")
+        self.loop_check.setChecked(loop)
+        form.addRow("回放速度", self.speed_spin)
+        form.addRow("", self.loop_check)
+        root.addLayout(form)
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Open
+            | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        root.addWidget(buttons)
+
+    @property
+    def speed(self) -> float:
+        return self.speed_spin.value()
+
+    @property
+    def loop(self) -> bool:
+        return self.loop_check.isChecked()
 
 
 class ReplaySessionDialog(QDialog):

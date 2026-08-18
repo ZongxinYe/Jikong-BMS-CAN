@@ -16,7 +16,14 @@ from bms_can_monitor.protocol import CanFrame
 
 def test_replay_csv_round_trip_including_remote_frame(tmp_path):
     source = [
-        CanFrame(0x02F4, bytes.fromhex("13 01 D7 11 33"), timestamp=1.0),
+        CanFrame(
+            0x02F4,
+            bytes.fromhex("13 01 D7 11 33"),
+            timestamp=1.0,
+            source="canalyst2",
+            source_device="SN-A",
+            device_slot=0,
+        ),
         CanFrame(
             0x18F128F4,
             bytes.fromhex("2C 01 90 01 E8 03 00 64"),
@@ -33,7 +40,9 @@ def test_replay_csv_round_trip_including_remote_frame(tmp_path):
     assert loaded[1].is_extended is True
     assert loaded[2].is_remote is True
     assert loaded[2].dlc == 6
-    assert all(frame.source == "replay_file" for frame in loaded)
+    assert loaded[0].source == "canalyst2"
+    assert loaded[0].source_device == "SN-A"
+    assert loaded[0].device_slot == 0
 
 
 def test_replay_csv_rejects_missing_columns_and_reverse_time(tmp_path):

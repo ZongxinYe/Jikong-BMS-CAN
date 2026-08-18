@@ -22,6 +22,8 @@ class CanFrame:
     channel: int = 0
     hardware_timestamp: int | None = None
     source: str = "live"
+    source_device: str = ""
+    device_slot: int | None = None
 
     def __post_init__(self) -> None:
         payload = bytes(self.data)
@@ -35,6 +37,8 @@ class CanFrame:
             raise ValueError("CAN 2.0 payload length must be 0..8 bytes")
         if not 0 <= self.channel:
             raise ValueError("CAN channel must be non-negative")
+        if self.device_slot is not None and not 0 <= self.device_slot <= 0x0B:
+            raise ValueError("BMS device slot must be 0..11 or None")
 
         dlc = len(payload) if self.dlc is None else self.dlc
         if not 0 <= dlc <= 8:

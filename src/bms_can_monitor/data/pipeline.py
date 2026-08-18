@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from threading import RLock
 from typing import Mapping
 
@@ -144,7 +144,12 @@ class DataPipeline:
             self.unknown_frames += 1
             return None
 
-        context = self._context(resolved.device_address)
+        logical_address = (
+            resolved.device_address
+            if frame.device_slot is None
+            else frame.device_slot
+        )
+        context = self._context(logical_address)
         previous_sum_revision = context.decoder.cell_voltages.complete_revision
         try:
             message = context.decoder.decode(
@@ -153,6 +158,8 @@ class DataPipeline:
         except DbcDecodeError:
             self.decode_errors += 1
             return None
+        if message.device_address != logical_address:
+            message = replace(message, device_address=logical_address)
 
         cell_values = (
             context.decoder.cell_voltages.values
@@ -187,14 +194,14 @@ class DataPipeline:
             active_faults=active_faults,
         )
         with self._context_lock:
-            self._detected_addresses.add(resolved.device_address)
+            self._detected_addresses.add(logical_address)
         self.ring_buffer.append_message(message)
         if cell_voltage_sum_v is not None and cell_voltage_sum_timestamp is not None:
             self.ring_buffer.append(
                 "CellVoltSum",
                 cell_voltage_sum_timestamp,
                 cell_voltage_sum_v,
-                device_address=resolved.device_address,
+                device_address=logical_address,
             )
         return message
 

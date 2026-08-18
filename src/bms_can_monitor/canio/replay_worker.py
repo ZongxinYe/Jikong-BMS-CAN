@@ -23,6 +23,9 @@ REPLAY_CSV_FIELDS = (
     "dlc",
     "data",
     "channel",
+    "source",
+    "source_device",
+    "device_slot",
 )
 
 
@@ -111,6 +114,7 @@ def load_replay_csv(path: str | Path) -> list[CanFrame]:
                 is_remote = _parse_bool(row.get("is_remote"))
                 dlc_text = (row.get("dlc") or "").strip()
                 dlc = int(dlc_text) if dlc_text else len(payload)
+                device_slot_text = (row.get("device_slot") or "").strip()
                 frames.append(
                     CanFrame(
                         can_id=_parse_can_id(row["can_id"]),
@@ -120,7 +124,11 @@ def load_replay_csv(path: str | Path) -> list[CanFrame]:
                         is_remote=is_remote,
                         dlc=dlc,
                         channel=int((row.get("channel") or "0").strip()),
-                        source="replay_file",
+                        source=(row.get("source") or "replay_file").strip(),
+                        source_device=(row.get("source_device") or "").strip(),
+                        device_slot=(
+                            int(device_slot_text) if device_slot_text else None
+                        ),
                     )
                 )
             except (TypeError, ValueError) as exc:
@@ -149,6 +157,11 @@ def write_replay_csv(path: str | Path, frames: Iterable[CanFrame]) -> Path:
                     "dlc": frame.dlc,
                     "data": frame.data.hex(" ").upper(),
                     "channel": frame.channel,
+                    "source": frame.source,
+                    "source_device": frame.source_device,
+                    "device_slot": (
+                        "" if frame.device_slot is None else frame.device_slot
+                    ),
                 }
             )
     return replay_path

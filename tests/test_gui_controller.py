@@ -1,6 +1,7 @@
 import json
 import os
 import sqlite3
+from types import SimpleNamespace
 from time import time
 
 import pytest
@@ -15,7 +16,12 @@ from bms_can_monitor.data import (
     SessionMetadata,
     SessionRecorder,
 )
-from bms_can_monitor.gui.controller import DbcMismatchError, GuiController
+from bms_can_monitor.canio import BusConfig
+from bms_can_monitor.gui.controller import (
+    DbcMismatchError,
+    GuiController,
+    LiveChannelConfig,
+)
 from bms_can_monitor.gui.demo import build_demo_frames
 from bms_can_monitor.protocol import CanFrame
 
@@ -57,12 +63,143 @@ def test_controller_drains_demo_frames_through_pipeline():
     controller.shutdown()
 
 
+def test_controller_connects_four_channels_across_two_shared_devices(monkeypatch):
+    leases = []
+    adapters = []
+    workers = []
+
+    class FakeLease:
+        def __init__(self, device_type, device_index, **kwargs):
+            self.device_type = device_type
+            self.device_index = device_index
+            self.kwargs = kwargs
+            leases.append(self)
+
+    class FakeAdapter:
+        def __init__(
+            self,
+            config,
+            *,
+            event_sink,
+            device_slot,
+            device_lease,
+        ):
+            self.config = config
+            self.event_sink = event_sink
+            self.device_slot = device_slot
+            self.device_lease = device_lease
+            self.is_started = False
+            self.closed = False
+            self.identity = None
+            adapters.append(self)
+
+        def connect(self):
+            self.is_started = True
+
+        def board_info(self):
+            return SimpleNamespace(
+                serial_number=f"SN-{self.config.device_index}"
+            )
+
+        def set_frame_identity(self, **identity):
+            self.identity = identity
+
+        def close(self, *, suppress_errors=False):
+            self.closed = True
+            self.is_started = False
+
+    class FakeWorker:
+        def __init__(self, adapter, output_queue, **kwargs):
+            self.adapter = adapter
+            self.output_queue = output_queue
+            self.kwargs = kwargs
+            self.started = False
+            self.stopped = False
+            self.stats = SimpleNamespace(frames_dropped=0)
+            workers.append(self)
+
+        def start(self):
+            self.started = True
+
+        def stop(self):
+            self.stopped = True
+
+        def join(self, timeout=None):
+            return None
+
+    monkeypatch.setattr(
+        "bms_can_monitor.gui.controller.Canalyst2DeviceLease", FakeLease
+    )
+    monkeypatch.setattr(
+        "bms_can_monitor.gui.controller.Canalyst2Adapter", FakeAdapter
+    )
+    monkeypatch.setattr(
+        "bms_can_monitor.gui.controller.CanReceiveWorker", FakeWorker
+    )
+    controller = GuiController(start_timers=False)
+    sources = tuple(
+        LiveChannelConfig(
+            slot,
+            BusConfig(device_index=slot // 2, channel=slot % 2),
+        )
+        for slot in range(4)
+    )
+
+    controller.connect_live_channels(sources)
+    controller._source_thread.join(1.0)
+
+    assert controller.source_state.active is True
+    assert len(leases) == 2
+    assert len(adapters) == 4
+    assert len(workers) == 4
+    assert adapters[0].device_lease is adapters[1].device_lease
+    assert adapters[2].device_lease is adapters[3].device_lease
+    assert [adapter.identity for adapter in adapters] == [
+        {"source_device": "SN-0", "device_slot": 0},
+        {"source_device": "SN-0", "device_slot": 1},
+        {"source_device": "SN-1", "device_slot": 2},
+        {"source_device": "SN-1", "device_slot": 3},
+    ]
+    assert controller.control_ready is False
+
+    controller.disconnect_source()
+    controller._source_thread.join(1.0)
+
+    assert controller.source_state.mode == "idle"
+    assert all(worker.stopped for worker in workers)
+    assert all(adapter.closed for adapter in adapters)
+    controller.shutdown()
+
+
 def test_controller_honors_drain_frame_limit():
     controller = GuiController(start_timers=False)
     frames = build_demo_frames(time(), 1)
     controller.inject_frames(frames)
     assert controller.drain_once(frame_limit=3, time_budget_ms=100) == 3
     assert controller.frame_queue.qsize() == len(frames) - 3
+    controller.shutdown()
+
+
+def test_live_stats_distinguish_received_errors_and_software_drops():
+    controller = GuiController(start_timers=False)
+    controller._receive_workers = {
+        0: SimpleNamespace(
+            stats=SimpleNamespace(
+                frames_received=120,
+                frames_dropped=3,
+                errors=1,
+            )
+        )
+    }
+    controller._rate_started -= 0.5
+
+    stats = controller.emit_stats()
+
+    assert stats.source_received_frames == 120
+    assert stats.source_dropped_frames == 3
+    assert stats.source_receive_errors == 1
+    assert stats.frames_per_second > 0
+    controller._receive_workers = {}
     controller.shutdown()
 
 
@@ -248,6 +385,48 @@ def test_five_bms_raw_recording_replay_preserves_address_scoped_state(tmp_path):
             assert actual.signals[name].value == expected[address].signals[name].value
         assert actual.cell_voltages_mv == expected[address].cell_voltages_mv
         assert len(actual.cell_voltages_mv) == 16
+    replayed.shutdown()
+
+
+def test_four_physical_sources_with_identical_can_ids_survive_recording_replay(
+    tmp_path,
+):
+    database = tmp_path / "four-channel-roundtrip.sqlite3"
+    recorded = GuiController(
+        start_timers=False,
+        recording_audit_path=tmp_path / "record-audit.jsonl",
+    )
+    session_id = recorded.start_recording(database, note="four physical channels")
+    frames = tuple(
+        CanFrame(
+            0x02F4,
+            bytes((0x90 + slot, 0x01, 0xA0, 0x0F, 50 + slot)),
+            timestamp=10.0 + slot / 1000,
+            channel=slot % 2,
+            source="canalyst2",
+            source_device=f"SN-{slot // 2}",
+            device_slot=slot,
+        )
+        for slot in range(4)
+    )
+    recorded.inject_frames(frames)
+    recorded.drain_once(time_budget_ms=100)
+    recorded.stop_recording()
+    recorded.shutdown()
+
+    replayed = GuiController(start_timers=False)
+    replayed.start_replay(database, session_id=session_id, speed=1_000.0)
+    replayed._source_thread.join(1.0)
+    replayed._replay_worker.join(1.0)
+    replayed.drain_once(time_budget_ms=100)
+
+    assert replayed.pipeline.detected_addresses == (0, 1, 2, 3)
+    assert [
+        replayed.pipeline.snapshot(slot).signals["SOC"].value
+        for slot in range(4)
+    ] == [50, 51, 52, 53]
+    assert replayed.slot_source(0) == ("SN-0", 0)
+    assert replayed.slot_source(3) == ("SN-1", 1)
     replayed.shutdown()
 
 

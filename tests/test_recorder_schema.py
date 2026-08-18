@@ -48,6 +48,8 @@ def test_recorder_creates_schema_and_persists_complete_session(tmp_path):
         channel=1,
         hardware_timestamp=1234,
         source="canalyst2",
+        source_device="SN-A",
+        device_slot=2,
     )
     message = JikongBmsDecoder().decode(frame, device_address=2)
     recorder.record_frame(frame)
@@ -62,7 +64,7 @@ def test_recorder_creates_schema_and_persists_complete_session(tmp_path):
     )
     recorder.flush()
 
-    assert query_one(database, "PRAGMA user_version") == (2,)
+    assert query_one(database, "PRAGMA user_version") == (3,)
     assert query_one(
         database,
         "SELECT COUNT(*) FROM raw_frames WHERE session_id = ?",
@@ -71,9 +73,21 @@ def test_recorder_creates_schema_and_persists_complete_session(tmp_path):
     assert table_exists(database, "signal_samples") is False
     raw = query_one(
         database,
-        "SELECT can_id, dlc, data, channel, hardware_timestamp FROM raw_frames",
+        """
+        SELECT can_id, dlc, data, channel, hardware_timestamp,
+               source_device, device_slot
+        FROM raw_frames
+        """,
     )
-    assert raw == (0x02F6, 5, bytes.fromhex("13 01 D7 11 33"), 1, 1234)
+    assert raw == (
+        0x02F6,
+        5,
+        bytes.fromhex("13 01 D7 11 33"),
+        1,
+        1234,
+        "SN-A",
+        2,
+    )
     event = query_one(database, "SELECT event_type, message, details_json FROM events")
     assert event[:2] == ("connected", "设备已连接")
     assert json.loads(event[2]) == {"bitrate": 250_000, "channel": 1}
@@ -248,7 +262,7 @@ def test_v1_schema_is_upgraded_without_deleting_legacy_signals(tmp_path):
     recorder.stop(ended_at=4.0)
 
     assert new_session == 2
-    assert query_one(database, "PRAGMA user_version") == (2,)
+    assert query_one(database, "PRAGMA user_version") == (3,)
     assert query_one(database, "SELECT COUNT(*) FROM signal_samples") == (1,)
     assert query_one(
         database,

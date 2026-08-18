@@ -35,6 +35,66 @@ class Canalyst2Error(RuntimeError):
         self.result = result
 
 
+class Canalyst2DeviceLease:
+    """Reference-count one physical ControlCAN device across its channels."""
+
+    def __init__(
+        self,
+        device_type: int,
+        device_index: int,
+        *,
+        dll: ctypes.CDLL | None = None,
+        dll_path: str | None = None,
+    ) -> None:
+        self.device_type = int(device_type)
+        self.device_index = int(device_index)
+        self._dll = dll
+        self._dll_path = dll_path
+        self._users = 0
+        self._lock = RLock()
+
+    @property
+    def library(self) -> ctypes.CDLL:
+        with self._lock:
+            if self._dll is None:
+                self._dll = load_library(self._dll_path)
+            return self._dll
+
+    @property
+    def users(self) -> int:
+        with self._lock:
+            return self._users
+
+    def acquire(self) -> int:
+        with self._lock:
+            if self._users == 0:
+                result = int(
+                    self.library.VCI_OpenDevice(
+                        self.device_type,
+                        self.device_index,
+                        0,
+                    )
+                )
+                if result != STATUS_OK:
+                    return result
+            self._users += 1
+            return STATUS_OK
+
+    def release(self) -> int:
+        with self._lock:
+            if self._users == 0:
+                return STATUS_OK
+            self._users -= 1
+            if self._users:
+                return STATUS_OK
+            return int(
+                self.library.VCI_CloseDevice(
+                    self.device_type,
+                    self.device_index,
+                )
+            )
+
+
 class Canalyst2Adapter:
     """Open, initialize, receive, transmit, reset, and close one CAN channel."""
 
@@ -44,10 +104,21 @@ class Canalyst2Adapter:
         *,
         dll: ctypes.CDLL | None = None,
         event_sink: EventSink | None = None,
+        source_device: str = "",
+        device_slot: int | None = None,
+        device_lease: Canalyst2DeviceLease | None = None,
     ) -> None:
         self.config = config or BusConfig()
         self._dll = dll
         self._event_sink = event_sink
+        self._source_device = source_device
+        self._device_slot = device_slot
+        self._device_lease = device_lease
+        if self._device_lease is not None and (
+            self._device_lease.device_type != self.config.device_type
+            or self._device_lease.device_index != self.config.device_index
+        ):
+            raise ValueError("device lease does not match the channel configuration")
         self._state = AdapterState.CLOSED
         self._device_open = False
         self._lock = RLock()
@@ -65,8 +136,21 @@ class Canalyst2Adapter:
     def last_error(self) -> str | None:
         return self._last_error
 
+    def set_frame_identity(
+        self,
+        *,
+        source_device: str,
+        device_slot: int | None,
+    ) -> None:
+        if device_slot is not None and not 0 <= device_slot <= 0x0B:
+            raise ValueError("BMS device slot must be 0..11 or None")
+        self._source_device = str(source_device)
+        self._device_slot = device_slot
+
     @property
     def library(self) -> ctypes.CDLL:
+        if self._device_lease is not None:
+            return self._device_lease.library
         if self._dll is None:
             raise Canalyst2Error("ControlCAN.dll is not loaded")
         return self._dll
@@ -102,15 +186,18 @@ class Canalyst2Adapter:
     def open_device(self) -> None:
         with self._lock:
             self._require_state(AdapterState.CLOSED)
-            if self._dll is None:
+            if self._dll is None and self._device_lease is None:
                 self._dll = load_library(self.config.effective_dll_path)
-            result = int(
-                self.library.VCI_OpenDevice(
-                    self.config.device_type,
-                    self.config.device_index,
-                    0,
+            if self._device_lease is not None:
+                result = self._device_lease.acquire()
+            else:
+                result = int(
+                    self.library.VCI_OpenDevice(
+                        self.config.device_type,
+                        self.config.device_index,
+                        0,
+                    )
                 )
-            )
             if result != STATUS_OK:
                 raise self._set_error("VCI_OpenDevice", result)
             self._device_open = True
@@ -177,11 +264,14 @@ class Canalyst2Adapter:
         )
 
     def _close_after_failed_connect(self) -> None:
-        if self._device_open and self._dll is not None:
+        if self._device_open:
             try:
-                self.library.VCI_CloseDevice(
-                    self.config.device_type, self.config.device_index
-                )
+                if self._device_lease is not None:
+                    self._device_lease.release()
+                else:
+                    self.library.VCI_CloseDevice(
+                        self.config.device_type, self.config.device_index
+                    )
             except Exception:
                 pass
         self._device_open = False
@@ -192,12 +282,15 @@ class Canalyst2Adapter:
             if not self._device_open:
                 self._state = AdapterState.CLOSED
                 return
-            result = int(
-                self.library.VCI_CloseDevice(
-                    self.config.device_type,
-                    self.config.device_index,
+            if self._device_lease is not None:
+                result = self._device_lease.release()
+            else:
+                result = int(
+                    self.library.VCI_CloseDevice(
+                        self.config.device_type,
+                        self.config.device_index,
+                    )
                 )
-            )
             self._device_open = False
             if result != STATUS_OK:
                 error = self._set_error("VCI_CloseDevice", result)
@@ -336,6 +429,8 @@ class Canalyst2Adapter:
                             int(raw.TimeStamp) if raw.TimeFlag else None
                         ),
                         source="canalyst2",
+                        source_device=self._source_device,
+                        device_slot=self._device_slot,
                     )
                 )
             return frames

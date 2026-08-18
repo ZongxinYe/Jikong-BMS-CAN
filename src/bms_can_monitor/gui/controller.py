@@ -7,6 +7,7 @@ from pathlib import Path
 from queue import Empty, Full, Queue
 from threading import RLock, Thread
 from time import monotonic, time
+from typing import Sequence
 
 from PySide6.QtCore import QObject, QTimer, Signal
 
@@ -17,6 +18,7 @@ from bms_can_monitor.canio import (
     CanEventType,
     CanReceiveWorker,
     Canalyst2Adapter,
+    Canalyst2DeviceLease,
     ControlAuthorization,
     ControlSafetyError,
     ControlSafetyGate,
@@ -91,12 +93,26 @@ class RecordingState:
 
 
 @dataclass(frozen=True, slots=True)
+class LiveChannelConfig:
+    device_slot: int
+    bus: BusConfig
+    alias: str = ""
+    route_by_slot: bool = True
+
+    def __post_init__(self) -> None:
+        if not 0 <= self.device_slot <= 3:
+            raise ValueError("four-channel device slot must be 0..3")
+
+
+@dataclass(frozen=True, slots=True)
 class GuiStats:
     frames_processed: int
     decoded_frames: int
     decode_errors: int
     queue_depth: int
+    source_received_frames: int
     source_dropped_frames: int
+    source_receive_errors: int
     frames_per_second: float
     recorder_queue_depth: int
 
@@ -149,6 +165,9 @@ class GuiController(QObject):
         self._recording_state = RecordingState()
         self._adapter: Canalyst2Adapter | None = None
         self._receive_worker: CanReceiveWorker | None = None
+        self._adapters: dict[int, Canalyst2Adapter] = {}
+        self._receive_workers: dict[int, CanReceiveWorker] = {}
+        self._current_live_sources: tuple[LiveChannelConfig, ...] = ()
         self._replay_worker: ReplayWorker | None = None
         self._replay_database_path: Path | None = None
         self._pending_replay_terminal_event: CanEvent | None = None
@@ -163,12 +182,14 @@ class GuiController(QObject):
         self._shutdown_requested = False
         self._demo_step = 0
         self._reported_addresses: tuple[int, ...] = ()
+        self._slot_sources: dict[int, tuple[str, int]] = {}
 
         self._frames_processed = 0
         self._decoded_frames = 0
         self._rate_frames = 0
         self._rate_started = monotonic()
         self._last_rate = 0.0
+        self._last_source_received = 0
 
         self._drain_timer = QTimer(self)
         self._drain_timer.setInterval(16)
@@ -197,6 +218,13 @@ class GuiController(QObject):
         return self._current_config
 
     @property
+    def current_live_sources(self) -> tuple[LiveChannelConfig, ...]:
+        return self._current_live_sources
+
+    def slot_source(self, device_slot: int) -> tuple[str, int] | None:
+        return self._slot_sources.get(int(device_slot))
+
+    @property
     def control_send_pending(self) -> bool:
         with self._source_lock:
             return self._control_send_pending
@@ -221,56 +249,153 @@ class GuiController(QObject):
         self._event_queue.put(event)
 
     def connect_live(self, config: BusConfig) -> None:
+        self.connect_live_channels(
+            (LiveChannelConfig(0, config, route_by_slot=False),)
+        )
+
+    def connect_live_channels(
+        self,
+        sources: Sequence[LiveChannelConfig],
+    ) -> None:
         if self.source_state.mode != "idle":
             raise RuntimeError("请先停止当前数据源")
-        self._current_config = config
-        self.pipeline.device_address = config.device_address
+        normalized = tuple(sources)
+        if not normalized:
+            raise ValueError("at least one CAN channel is required")
+        if len(normalized) > 4:
+            raise ValueError("at most four CAN channels are supported")
+        if len(normalized) > 1 and any(
+            not source.route_by_slot for source in normalized
+        ):
+            raise ValueError("multi-channel sources must route by device slot")
+        slots = [source.device_slot for source in normalized]
+        endpoints = [
+            (source.bus.device_index, source.bus.channel) for source in normalized
+        ]
+        if len(set(slots)) != len(slots):
+            raise ValueError("BMS device slots must be unique")
+        if len(set(endpoints)) != len(endpoints):
+            raise ValueError("CAN device/channel endpoints must be unique")
+        dll_paths = {source.bus.effective_dll_path.resolve() for source in normalized}
+        if len(dll_paths) != 1:
+            raise ValueError("all live channels must use the same ControlCAN.dll")
+        self._current_live_sources = normalized
+        self._current_config = normalized[0].bus
+        self.pipeline.device_address = (
+            normalized[0].device_slot
+            if normalized[0].route_by_slot
+            else normalized[0].bus.device_address
+        )
         self.reset_data()
         self._set_source_state(
-            SourceState("live", "正在连接 CANalyst-II", busy=True)
+            SourceState(
+                "live",
+                "正在连接 CANalyst-II",
+                busy=True,
+                detail=f"{len(normalized)} 个物理通道",
+            )
         )
         self._source_thread = Thread(
-            target=self._connect_live_worker,
-            args=(config,),
+            target=self._connect_live_channels_worker,
+            args=(normalized,),
             name="gui-connect-live",
             daemon=True,
         )
         self._source_thread.start()
 
     def _connect_live_worker(self, config: BusConfig) -> None:
-        adapter = Canalyst2Adapter(config, event_sink=self._enqueue_event)
+        self._connect_live_channels_worker(
+            (LiveChannelConfig(0, config, route_by_slot=False),)
+        )
+
+    def _connect_live_channels_worker(
+        self,
+        sources: tuple[LiveChannelConfig, ...],
+    ) -> None:
+        leases: dict[tuple[int, int], Canalyst2DeviceLease] = {}
+        adapters: dict[int, Canalyst2Adapter] = {}
+        workers: dict[int, CanReceiveWorker] = {}
         try:
-            adapter.connect()
+            for source in sources:
+                config = source.bus
+                lease_key = (config.device_type, config.device_index)
+                lease = leases.get(lease_key)
+                if lease is None:
+                    lease = Canalyst2DeviceLease(
+                        config.device_type,
+                        config.device_index,
+                        dll_path=str(config.effective_dll_path),
+                    )
+                    leases[lease_key] = lease
+                adapter = Canalyst2Adapter(
+                    config,
+                    event_sink=self._enqueue_event,
+                    device_slot=(
+                        source.device_slot if source.route_by_slot else None
+                    ),
+                    device_lease=lease,
+                )
+                adapter.connect()
+                board = adapter.board_info()
+                adapter.set_frame_identity(
+                    source_device=(
+                        board.serial_number or f"device-{config.device_index}"
+                    ),
+                    device_slot=(
+                        source.device_slot if source.route_by_slot else None
+                    ),
+                )
+                adapters[source.device_slot] = adapter
             if self._shutdown_requested:
-                adapter.close(suppress_errors=True)
+                for adapter in reversed(tuple(adapters.values())):
+                    adapter.close(suppress_errors=True)
                 return
-            worker = CanReceiveWorker(
-                adapter,
-                self.frame_queue,
-                batch_size=config.receive_batch_size,
-                wait_ms=config.receive_wait_ms,
-                event_sink=self._enqueue_event,
-            )
+            for source in sources:
+                adapter = adapters[source.device_slot]
+                config = source.bus
+                workers[source.device_slot] = CanReceiveWorker(
+                    adapter,
+                    self.frame_queue,
+                    batch_size=config.receive_batch_size,
+                    wait_ms=config.receive_wait_ms,
+                    event_sink=self._enqueue_event,
+                )
             with self._source_lock:
-                self._adapter = adapter
-                self._receive_worker = worker
-            worker.start()
+                self._adapters = dict(adapters)
+                self._receive_workers = dict(workers)
+                if len(adapters) == 1:
+                    self._adapter = next(iter(adapters.values()))
+                    self._receive_worker = next(iter(workers.values()))
+                else:
+                    self._adapter = None
+                    self._receive_worker = None
+            for worker in workers.values():
+                worker.start()
+            detail = " / ".join(
+                f"BMS {source.device_slot + 1}: "
+                f"{adapters[source.device_slot].board_info().serial_number or '未知序列号'} "
+                f"CAN{source.bus.channel + 1}"
+                for source in sources
+            )
             self._set_source_state(
                 SourceState(
                     "live",
-                    "CANalyst-II 已连接",
+                    f"CANalyst-II 已连接（{len(sources)} 路）",
                     active=True,
-                    detail=(
-                        f"设备 {config.device_index} / CAN{config.channel + 1} / "
-                        f"{config.bitrate // 1000} kbps"
-                    ),
+                    detail=detail,
                 )
             )
         except Exception as exc:
-            adapter.close(suppress_errors=True)
+            for worker in workers.values():
+                worker.stop()
+                worker.join(1.0)
+            for adapter in reversed(tuple(adapters.values())):
+                adapter.close(suppress_errors=True)
             with self._source_lock:
                 self._adapter = None
                 self._receive_worker = None
+                self._adapters = {}
+                self._receive_workers = {}
             self._set_source_state(SourceState())
             self.error_raised.emit(f"CANalyst-II 连接失败：{exc}")
 
@@ -423,21 +548,29 @@ class GuiController(QObject):
 
     def _stop_source_blocking(self) -> None:
         with self._source_lock:
-            receive_worker = self._receive_worker
+            receive_workers = tuple(self._receive_workers.values())
+            if not receive_workers and self._receive_worker is not None:
+                receive_workers = (self._receive_worker,)
             replay_worker = self._replay_worker
-            adapter = self._adapter
-        if receive_worker is not None:
-            receive_worker.stop()
-            receive_worker.join(2.0)
+            adapters = tuple(self._adapters.values())
+            if not adapters and self._adapter is not None:
+                adapters = (self._adapter,)
+        for worker in receive_workers:
+            worker.stop()
+        for worker in receive_workers:
+            worker.join(2.0)
         if replay_worker is not None:
             replay_worker.stop()
             replay_worker.join(2.0)
-        if adapter is not None:
+        for adapter in reversed(adapters):
             adapter.close(suppress_errors=True)
         with self._source_lock:
             self._receive_worker = None
             self._replay_worker = None
             self._adapter = None
+            self._adapters = {}
+            self._receive_workers = {}
+            self._current_live_sources = ()
         self._replay_database_path = None
         self._set_source_state(SourceState())
 
@@ -658,6 +791,10 @@ class GuiController(QObject):
         state = self.source_state
         if state.mode != "live" or not state.active:
             raise ControlSafetyError("BMS control requires an active live CAN connection")
+        if len(self._current_live_sources) > 1:
+            raise ControlSafetyError(
+                "多物理通道模式下控制发送暂时锁定，避免通道目标误选"
+            )
         config = self._current_config
         if config.mode != 0:
             raise ControlSafetyError("BMS control is disabled in listen-only or self-test mode")
@@ -776,11 +913,13 @@ class GuiController(QObject):
         self._rate_frames = 0
         self._last_rate = 0.0
         self._rate_started = monotonic()
+        self._last_source_received = 0
         for address in previous_addresses:
             self.bms_snapshot_updated.emit(
                 address, BmsSnapshot(timestamp=0.0)
             )
         self._reported_addresses = ()
+        self._slot_sources.clear()
         self.detected_addresses_changed.emit(())
         self.snapshot_updated.emit(BmsSnapshot(timestamp=0.0))
         self.emit_stats()
@@ -825,6 +964,11 @@ class GuiController(QObject):
                 frame = self.frame_queue.get_nowait()
             except Empty:
                 break
+            if frame.device_slot is not None:
+                self._slot_sources[frame.device_slot] = (
+                    frame.source_device,
+                    frame.channel,
+                )
             try:
                 message = self.pipeline.process_frame(frame)
             except RecorderError as exc:
@@ -933,17 +1077,29 @@ class GuiController(QObject):
     def emit_stats(self) -> GuiStats:
         now = monotonic()
         elapsed = now - self._rate_started
-        if elapsed >= 0.25:
-            self._last_rate = self._rate_frames / elapsed
-            self._rate_frames = 0
-            self._rate_started = now
-
         dropped = 0
+        received = 0
+        receive_errors = 0
         with self._source_lock:
-            if self._receive_worker is not None:
-                dropped += self._receive_worker.stats.frames_dropped
+            receive_workers = tuple(self._receive_workers.values())
+            if not receive_workers and self._receive_worker is not None:
+                receive_workers = (self._receive_worker,)
+            for worker in receive_workers:
+                worker_stats = worker.stats
+                received += getattr(worker_stats, "frames_received", 0)
+                dropped += getattr(worker_stats, "frames_dropped", 0)
+                receive_errors += getattr(worker_stats, "errors", 0)
             if self._replay_worker is not None:
                 dropped += self._replay_worker.stats.dropped
+        if elapsed >= 0.25:
+            if receive_workers:
+                delta = max(0, received - self._last_source_received)
+                self._last_rate = delta / elapsed
+                self._last_source_received = received
+            else:
+                self._last_rate = self._rate_frames / elapsed
+            self._rate_frames = 0
+            self._rate_started = now
         recorder_depth = 0
         if self._recorder is not None:
             recorder_depth = self._recorder.stats.queued_items
@@ -952,7 +1108,9 @@ class GuiController(QObject):
             decoded_frames=self._decoded_frames,
             decode_errors=self.pipeline.decode_errors,
             queue_depth=self.frame_queue.qsize(),
+            source_received_frames=received,
             source_dropped_frames=dropped,
+            source_receive_errors=receive_errors,
             frames_per_second=self._last_rate,
             recorder_queue_depth=recorder_depth,
         )

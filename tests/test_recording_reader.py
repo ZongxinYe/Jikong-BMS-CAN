@@ -29,6 +29,8 @@ def create_recording(tmp_path):
             channel=1,
             hardware_timestamp=123,
             source="canalyst2",
+            source_device="SN-A",
+            device_slot=0,
         )
     )
     recorder.record_frame(
@@ -39,6 +41,8 @@ def create_recording(tmp_path):
             is_extended=True,
             channel=1,
             source="canalyst2",
+            source_device="SN-B",
+            device_slot=1,
         )
     )
     recorder.stop(ended_at=20.0, detected_addresses=(0, 1))
@@ -83,6 +87,10 @@ def test_reader_streams_frames_in_repeatable_chunks_and_is_read_only(tmp_path):
         (frame.can_id, frame.data) for frame in first
     ]
     assert first[0].hardware_timestamp == 123
+    assert first[0].source_device == "SN-A"
+    assert first[0].device_slot == 0
+    assert first[1].source_device == "SN-B"
+    assert first[1].device_slot == 1
 
     with reader._connect() as connection:
         with pytest.raises(sqlite3.OperationalError):
@@ -146,6 +154,9 @@ def test_reader_supports_unmodified_v1_database(tmp_path):
     assert summary.storage_mode == "legacy_signals"
     assert summary.detected_addresses == (3,)
     assert summary.frame_count == 1
+    legacy_frame = next(RecordingReader(database).iter_frames(1))
+    assert legacy_frame.source_device == ""
+    assert legacy_frame.device_slot is None
 
 
 def test_reader_rejects_missing_and_future_schema(tmp_path):

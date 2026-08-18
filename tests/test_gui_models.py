@@ -35,6 +35,31 @@ def test_frame_model_is_bounded_and_formats_can_ids():
     assert model.data(model.index(1, 2)) == "0x18F428F4"
 
 
+def test_frame_model_rolls_old_rows_without_resetting_the_whole_model():
+    qapp()
+    model = FrameTableModel(max_rows=3)
+    resets = []
+    removals = []
+    model.modelReset.connect(lambda: resets.append(True))
+    model.rowsRemoved.connect(lambda *args: removals.append(args))
+    model.append_batch(
+        [
+            (CanFrame(0x120, b"\x00", timestamp=1.0), "A"),
+            (CanFrame(0x121, b"\x01", timestamp=2.0), "B"),
+            (CanFrame(0x122, b"\x02", timestamp=3.0), "C"),
+        ]
+    )
+    resets.clear()
+
+    model.append_batch([(CanFrame(0x123, b"\x03", timestamp=4.0), "D")])
+
+    assert resets == []
+    assert len(removals) == 1
+    assert model.rowCount() == 3
+    assert model.data(model.index(0, 2)) == "0x121"
+    assert model.data(model.index(2, 2)) == "0x123"
+
+
 def test_frame_filter_searches_across_visible_columns():
     qapp()
     model = FrameTableModel()

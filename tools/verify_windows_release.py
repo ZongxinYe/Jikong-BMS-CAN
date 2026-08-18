@@ -26,6 +26,9 @@ def verify_release(path: str | Path, *, launch: bool = False) -> tuple[str, ...]
     )
     v12_guide = release / "Documentation" / "v1.2-record-replay-reliability.md"
     v13_guide = release / "Documentation" / "v1.3-close-confirmation.md"
+    v20_guide = (
+        release / "Documentation" / "v2.0-four-channel-physical-sources.md"
+    )
     required = (
         release,
         internal,
@@ -35,6 +38,7 @@ def verify_release(path: str | Path, *, launch: bool = False) -> tuple[str, ...]
         multi_bms_guide,
         v12_guide,
         v13_guide,
+        v20_guide,
     )
     missing = [item for item in required if not item.exists()]
     if missing:
@@ -51,6 +55,7 @@ def verify_release(path: str | Path, *, launch: bool = False) -> tuple[str, ...]
         f"multi_bms_guide={multi_bms_guide}",
         f"v12_guide={v12_guide}",
         f"v13_guide={v13_guide}",
+        f"v20_guide={v20_guide}",
     ]
     if launch:
         environment = os.environ.copy()
