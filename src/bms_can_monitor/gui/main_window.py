@@ -88,9 +88,15 @@ QStatusBar { background: #ffffff; border-top: 1px solid #d8dde5; }
 
 
 class MainWindow(QMainWindow):
-    def __init__(self, controller: GuiController | None = None) -> None:
+    def __init__(
+        self,
+        controller: GuiController | None = None,
+        *,
+        confirm_on_close: bool = True,
+    ) -> None:
         super().__init__()
         self.controller = controller or GuiController(self)
+        self._confirm_on_close = confirm_on_close
         self.setWindowTitle("BMS CAN Monitor")
         self.resize(1440, 900)
         self.setMinimumSize(1024, 680)
@@ -459,6 +465,23 @@ class MainWindow(QMainWindow):
 
     def _toggle_recording(self, checked: bool) -> None:
         if not checked:
+            state = self.controller.recording_state
+            if state.active:
+                answer = QMessageBox.question(
+                    self,
+                    "确认停止记录",
+                    "停止后，后续 CAN 数据将不再写入当前记录。\n\n"
+                    f"会话：#{state.session_id}\n"
+                    f"文件：{state.database_path}\n\n"
+                    "确定要停止记录吗？",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.No,
+                )
+                if answer != QMessageBox.StandardButton.Yes:
+                    self.record_action.blockSignals(True)
+                    self.record_action.setChecked(True)
+                    self.record_action.blockSignals(False)
+                    return
             try:
                 self.controller.stop_recording()
             except Exception as exc:
@@ -703,6 +726,18 @@ class MainWindow(QMainWindow):
         QMessageBox.critical(self, "BMS CAN Monitor", message)
 
     def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
+        if self._confirm_on_close:
+            answer = QMessageBox.question(
+                self,
+                "确认退出",
+                "退出将停止当前 CAN 数据源和数据记录。\n\n"
+                "确定要退出 BMS CAN Monitor 吗？",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                event.ignore()
+                return
         self.waveform_timer.stop()
         self.controller.shutdown()
         event.accept()

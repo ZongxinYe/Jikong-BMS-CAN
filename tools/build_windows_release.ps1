@@ -34,6 +34,7 @@ try {
     Copy-Item -LiteralPath (Join-Path $ProjectRoot "docs\phase6-field-validation.md") -Destination $DocumentationDirectory -Force
     Copy-Item -LiteralPath (Join-Path $ProjectRoot "docs\phase7-multi-bms-raw-replay.md") -Destination $DocumentationDirectory -Force
     Copy-Item -LiteralPath (Join-Path $ProjectRoot "docs\v1.2-record-replay-reliability.md") -Destination $DocumentationDirectory -Force
+    Copy-Item -LiteralPath (Join-Path $ProjectRoot "docs\v1.3-close-confirmation.md") -Destination $DocumentationDirectory -Force
 
     python -B tools\verify_windows_release.py $ReleaseDirectory
     if ($LASTEXITCODE -ne 0) {

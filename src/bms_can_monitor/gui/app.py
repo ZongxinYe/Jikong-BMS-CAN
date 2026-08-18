@@ -75,7 +75,7 @@ def create_application(argv: list[str] | None = None) -> tuple[QApplication, Mai
     pg.setConfigOptions(antialias=False, background="#ffffff", foreground="#344054")
 
     controller = GuiController()
-    window = MainWindow(controller)
+    window = MainWindow(controller, confirm_on_close=not args.smoke_test)
     if args.demo or args.smoke_test:
         controller.start_demo()
     elif args.replay is not None:

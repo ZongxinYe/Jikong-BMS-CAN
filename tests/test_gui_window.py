@@ -6,13 +6,14 @@ import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+from PySide6.QtGui import QCloseEvent
 from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
 
 from bms_can_monitor.canio.events import CanEvent, CanEventType
 from bms_can_monitor.data import BmsSignalKey, SessionMetadata, SessionRecorder
-from bms_can_monitor.gui.controller import GuiController, SourceState
+from bms_can_monitor.gui.controller import GuiController, RecordingState, SourceState
 from bms_can_monitor.gui.demo import build_demo_frames
-from bms_can_monitor.gui.app import configure_application
+from bms_can_monitor.gui.app import configure_application, create_application
 from bms_can_monitor.gui.main_window import MainWindow
 from bms_can_monitor.protocol import CanFrame
 
@@ -21,7 +22,7 @@ def test_main_window_builds_and_refreshes_offscreen():
     app = QApplication.instance() or QApplication([])
     configure_application(app)
     controller = GuiController(start_timers=False)
-    window = MainWindow(controller)
+    window = MainWindow(controller, confirm_on_close=False)
     window.show()
     controller.inject_frames(build_demo_frames(time(), 3))
     controller.drain_once(time_budget_ms=100)
@@ -92,7 +93,7 @@ def test_main_window_creates_and_clears_five_bms_dashboards():
     app = QApplication.instance() or QApplication([])
     configure_application(app)
     controller = GuiController(start_timers=False)
-    window = MainWindow(controller)
+    window = MainWindow(controller, confirm_on_close=False)
     frames = [
         CanFrame(
             0x02F4 + address,
@@ -123,7 +124,7 @@ def test_replay_finish_keeps_last_waveform_visible():
     app = QApplication.instance() or QApplication([])
     configure_application(app)
     controller = GuiController(start_timers=False)
-    window = MainWindow(controller)
+    window = MainWindow(controller, confirm_on_close=False)
     try:
         controller._set_source_state(
             SourceState("replay", "离线回放中", active=True)
@@ -179,7 +180,7 @@ def test_unfinalized_recording_requires_confirmation_before_replay(
         )
 
     controller = GuiController(start_timers=False)
-    window = MainWindow(controller)
+    window = MainWindow(controller, confirm_on_close=False)
     warnings = []
     started = []
     monkeypatch.setattr(
@@ -208,3 +209,120 @@ def test_unfinalized_recording_requires_confirmation_before_replay(
     finally:
         window.close()
         app.processEvents()
+
+
+def test_close_confirmation_cancel_keeps_window_running(monkeypatch):
+    app = QApplication.instance() or QApplication([])
+    configure_application(app)
+    controller = GuiController(start_timers=False)
+    window = MainWindow(controller)
+    prompts = []
+    shutdown_calls = []
+    monkeypatch.setattr(
+        QMessageBox,
+        "question",
+        lambda *args, **kwargs: (
+            prompts.append((args, kwargs)) or QMessageBox.StandardButton.No
+        ),
+    )
+    monkeypatch.setattr(controller, "shutdown", lambda: shutdown_calls.append(True))
+
+    event = QCloseEvent()
+    window.closeEvent(event)
+
+    assert event.isAccepted() is False
+    assert window.waveform_timer.isActive() is True
+    assert shutdown_calls == []
+    assert len(prompts) == 1
+    assert prompts[0][0][1] == "确认退出"
+    assert prompts[0][0][4] == QMessageBox.StandardButton.No
+    window.waveform_timer.stop()
+
+
+def test_stop_recording_confirmation_cancel_keeps_recording(tmp_path, monkeypatch):
+    app = QApplication.instance() or QApplication([])
+    configure_application(app)
+    controller = GuiController(start_timers=False)
+    window = MainWindow(controller, confirm_on_close=False)
+    database = tmp_path / "active-recording.sqlite3"
+    state = RecordingState(True, database, 17)
+    controller._recording_state = state
+    window._apply_recording_state(state)
+    prompts = []
+    stop_calls = []
+    monkeypatch.setattr(
+        QMessageBox,
+        "question",
+        lambda *args, **kwargs: (
+            prompts.append((args, kwargs)) or QMessageBox.StandardButton.No
+        ),
+    )
+    monkeypatch.setattr(
+        controller, "stop_recording", lambda: stop_calls.append(True)
+    )
+
+    window.record_action.trigger()
+
+    assert window.record_action.isChecked() is True
+    assert stop_calls == []
+    assert len(prompts) == 1
+    assert prompts[0][0][1] == "确认停止记录"
+    assert "#17" in prompts[0][0][2]
+    assert str(database) in prompts[0][0][2]
+    assert prompts[0][0][4] == QMessageBox.StandardButton.No
+    window.waveform_timer.stop()
+
+
+def test_stop_recording_confirmation_accepts_and_stops_once(tmp_path, monkeypatch):
+    app = QApplication.instance() or QApplication([])
+    configure_application(app)
+    controller = GuiController(start_timers=False)
+    window = MainWindow(controller, confirm_on_close=False)
+    state = RecordingState(True, tmp_path / "active-recording.sqlite3", 18)
+    controller._recording_state = state
+    window._apply_recording_state(state)
+    stop_calls = []
+    monkeypatch.setattr(
+        QMessageBox,
+        "question",
+        lambda *args, **kwargs: QMessageBox.StandardButton.Yes,
+    )
+    monkeypatch.setattr(
+        controller, "stop_recording", lambda: stop_calls.append(True)
+    )
+
+    window.record_action.trigger()
+
+    assert window.record_action.isChecked() is False
+    assert stop_calls == [True]
+    window.waveform_timer.stop()
+
+
+def test_close_confirmation_accepts_and_shuts_down_once(monkeypatch):
+    app = QApplication.instance() or QApplication([])
+    configure_application(app)
+    controller = GuiController(start_timers=False)
+    window = MainWindow(controller)
+    shutdown_calls = []
+    monkeypatch.setattr(
+        QMessageBox,
+        "question",
+        lambda *args, **kwargs: QMessageBox.StandardButton.Yes,
+    )
+    monkeypatch.setattr(controller, "shutdown", lambda: shutdown_calls.append(True))
+
+    event = QCloseEvent()
+    window.closeEvent(event)
+
+    assert event.isAccepted() is True
+    assert window.waveform_timer.isActive() is False
+    assert shutdown_calls == [True]
+
+
+def test_smoke_test_window_disables_close_confirmation():
+    app, window = create_application(["--smoke-test"])
+
+    assert window._confirm_on_close is False
+
+    window.close()
+    app.processEvents()
